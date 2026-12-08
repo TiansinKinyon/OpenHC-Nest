@@ -226,6 +226,19 @@ class ConnectionController(context: Context) {
      * 投屏视图换算好的触摸（主线程）。回控就绪前不发；发送在协议线程上做，异常就地接住：
      * 任务里抛出的异常会让整个执行器退出。
      */
+    internal fun sendProjectionMic(pcm: ByteArray, rate: Int) {
+        inputTarget?.takeUnless { it.tearingDown }?.mic?.externalPcm(pcm, rate)
+    }
+
+    internal fun projectionFocus(taken: Boolean) {
+        val current = inputTarget ?: return
+        if (!current.tearingDown) current.runner.submit {
+            current.session.sendAudioFocus(if (taken)
+                io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus.LOST_TRANSIENT
+            else io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus.GAINED)
+        }
+    }
+
     fun sendInput(input: HiSightInput) {
         val current = inputTarget ?: return
         if (!current.inputReady) return
@@ -340,7 +353,7 @@ class ConnectionController(context: Context) {
         }
         val audio = AudioPreferences(app).toSettings()
         val micGranted = MicPermission.granted(app)
-        val mic = AudioPreferences(app).micSettings(micGranted)
+        val mic = AudioPreferences(app).micSettings(micGranted || io.github.gcbond.openhc.bridge.HyperCarLink.attached)
         val config = try {
             ReceiverConfig(
                 identity = identity,
@@ -351,7 +364,7 @@ class ConnectionController(context: Context) {
                 authEnvelopeVersion = identity.authEnvelopeVersion,
                 trustStore = trustStore,
                 touchInput = true,
-                mediaKeyInput = MediaKeyPreferences(app).enabled,
+                mediaKeyInput = MediaKeyPreferences(app).enabled || io.github.gcbond.openhc.bridge.HyperCarLink.attached,
                 audio = audio,
                 mic = mic,
             )

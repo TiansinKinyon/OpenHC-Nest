@@ -390,6 +390,15 @@ class WirelessController(
     }
 
     /** 投屏视图换算好的触摸（主线程）。回控就绪前不发；发送在协议线程上做，异常就地接住。 */
+    internal fun projectionFocus(taken: Boolean) {
+        val current = inputTarget ?: return
+        if (!current.tearingDown) current.runner.submit {
+            current.bridge.sendAudioFocus(if (taken)
+                io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus.LOST_TRANSIENT
+            else io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus.GAINED)
+        }
+    }
+
     fun sendInput(input: HiSightInput) {
         val current = inputTarget ?: return
         if (!current.inputReady) return
@@ -540,7 +549,7 @@ class WirelessController(
                 trustStore = trustStore,
                 supportsUsb = true,
                 touchInput = true,
-                mediaKeyInput = MediaKeyPreferences(app).enabled,
+                mediaKeyInput = MediaKeyPreferences(app).enabled || io.github.gcbond.openhc.bridge.HyperCarLink.attached,
                 timeouts = WirelessNetworkPlan.timeouts(),
                 audio = audio,
             )

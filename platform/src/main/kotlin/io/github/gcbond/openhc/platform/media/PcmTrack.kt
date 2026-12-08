@@ -36,6 +36,7 @@ object PcmTrack {
         channelMask: Int,
         bufferBytes: Int,
         lowLatency: Boolean,
+        standardAttributes: Boolean = false,
     ): Built {
         val choice = AudioStreamChoice.normalize(stream)
         var rejection: String? = null
@@ -47,7 +48,7 @@ object PcmTrack {
             val why = byNumber.exceptionOrNull()
             rejection = "声道 $choice 号被系统拒绝（${why?.javaClass?.simpleName}：${why?.message}），改按用途建"
         }
-        val attrs = usage.trackAttributes()
+        val attrs = if (standardAttributes) TrackAttributes(usage.attributes(), "") else usage.trackAttributes()
         val builder = AudioTrack.Builder()
             .setAudioAttributes(attrs.attributes)
             .setAudioFormat(

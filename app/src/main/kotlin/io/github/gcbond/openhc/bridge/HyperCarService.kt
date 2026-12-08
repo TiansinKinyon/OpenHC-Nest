@@ -1,0 +1,200 @@
+package io.github.gcbond.openhc.bridge
+
+import android.app.Service
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.SystemClock
+import android.view.KeyEvent
+import io.github.gcbond.openhc.OpenHcApp
+import io.github.gcbond.openhc.connection.Phase
+import io.github.gcbond.openhc.input.MediaKeys
+import io.github.gcbond.openhc.wireless.WirelessPhase
+import io.github.hypercar.bridge.CarLinkBridge as Wire
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+
+internal object HyperCarLink {
+    @Volatile var attached = false
+    val state = MutableStateFlow(Status())
+    var clusterFrame: ((Bitmap) -> Unit)? = null
+
+    data class Status(val call: Int = 0, val recording: Boolean = false, val playing: Boolean = false)
+}
+
+/** Session messages are accepted only from the HyperCar UID and its current reply Binder. */
+class HyperCarService : Service() {
+    private val main = Handler(Looper.getMainLooper(), ::receive)
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private val messenger = Messenger(main)
+    private val app get() = application as OpenHcApp
+    private var peer: Messenger? = null
+    private var death: IBinder.DeathRecipient? = null
+    private var audioTaken: Boolean? = null
+    private var linked = false
+    private val hyperCarUid by lazy {
+        runCatching { packageManager.getApplicationInfo(Wire.HYPERCAR, 0).uid }.getOrDefault(-1)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch {
+            combine(app.connection.state, app.wireless.state, HyperCarLink.state) { wired, wireless, status ->
+                val connected = wired.phase == Phase.PROJECTING || wireless.phase == WirelessPhase.PROJECTING
+                connected to if (connected) status else HyperCarLink.Status()
+            }.distinctUntilChanged().collect { (connected, status) ->
+                if (peer == null) return@collect
+                if (linked != connected) {
+                    linked = connected
+                    send(Wire.LINK, if (linked) 1 else 0)
+                    if (linked) audioTaken?.let(::publishFocus)
+                }
+                send(Wire.CALL, status.call)
+                send(Wire.RECORDING, if (status.recording) 1 else 0)
+                sendPlayback(status.playing)
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent): IBinder = messenger.binder
+
+    private fun receive(msg: Message): Boolean {
+        if (hyperCarUid < 0 || msg.sendingUid != hyperCarUid) return true
+        val reply = msg.replyTo ?: return true
+        if (msg.what == Wire.ATTACH && msg.arg1 == Wire.VERSION) {
+            attach(reply)
+            return true
+        }
+        if (peer?.binder != reply.binder) return true
+        when (msg.what) {
+            Wire.DETACH -> detach()
+            Wire.KEY -> if (linked) {
+                val callState = HyperCarLink.state.value.call
+                val allowed = when (msg.arg1) {
+                    0xb0020 -> callState == 2
+                    0xb0026 -> callState == 2 || callState == 4
+                    else -> true
+                }
+                if (allowed) hyperCarKey(msg.arg1)?.let(MediaKeys::tapFromProjection)
+            }
+            Wire.AUDIO_TAKE -> {
+                audioTaken = msg.arg1 != 0
+                if (linked) publishFocus(msg.arg1 != 0)
+            }
+            Wire.MICROPHONE -> if (linked && msg.arg2 == 0 && msg.arg1 in 8_000..48_000) {
+                val pcm = msg.data.getByteArray("pcm")
+                val sentAt = msg.data.getLong("sentAtMs", Long.MIN_VALUE)
+                val now = SystemClock.elapsedRealtime()
+                if (pcm != null && pcm.size in 2..Wire.MAX_PCM && pcm.size % 2 == 0 && sentAt in (now - 500)..now) {
+                    app.connection.sendProjectionMic(pcm, msg.arg1)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun publishFocus(taken: Boolean) {
+        if (app.connection.state.value.phase == Phase.PROJECTING) app.connection.projectionFocus(taken)
+        else app.wirelessIfCreated?.projectionFocus(taken)
+    }
+
+    private fun attach(reply: Messenger) {
+        detach()
+        val recipient = IBinder.DeathRecipient { main.post { if (peer?.binder == reply.binder) detach() } }
+        if (runCatching { reply.binder.linkToDeath(recipient, 0) }.isFailure) return
+        peer = reply
+        death = recipient
+        HyperCarLink.attached = true
+        HyperCarLink.clusterFrame = { bitmap ->
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                try {
+                    if (peer !== reply || !linked) return@launch
+                    val jpeg = withContext(Dispatchers.Default) {
+                        ByteArrayOutputStream().use {
+                            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 72, it) &&
+                                it.size() in 1..Wire.MAX_ARTWORK) it.toByteArray() else null
+                        }
+                    }
+                    if (jpeg != null && linked && peer === reply) {
+                        send(Wire.CLUSTER_FRAME, 0, Bundle().apply { putByteArray("jpeg", jpeg) })
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        }
+        linked = app.connection.state.value.phase == Phase.PROJECTING ||
+            app.wireless.state.value.phase == WirelessPhase.PROJECTING
+        send(Wire.READY, Wire.VERSION)
+        send(Wire.LINK, if (linked) 1 else 0)
+        send(Wire.CALL, if (linked) HyperCarLink.state.value.call else 0)
+        send(Wire.RECORDING, if (linked && HyperCarLink.state.value.recording) 1 else 0)
+        sendPlayback(linked && HyperCarLink.state.value.playing)
+    }
+
+    private fun sendPlayback(playing: Boolean) {
+        send(Wire.MUSIC, if (playing) 1 else 0, Bundle().apply { putBoolean("playing", playing) })
+    }
+
+    private fun send(what: Int, value: Int, data: Bundle? = null) {
+        val client = peer ?: return
+        val message = Message.obtain(null, what, value, 0).apply { if (data != null) this.data = data }
+        if (runCatching { client.send(message) }.isFailure) detach()
+    }
+
+    private fun detach() {
+        val client = peer ?: return
+        peer = null
+        death?.let { runCatching { client.binder.unlinkToDeath(it, 0) } }
+        death = null
+        linked = false
+        audioTaken = null
+        HyperCarLink.attached = false
+        HyperCarLink.clusterFrame = null
+    }
+
+    override fun onUnbind(intent: Intent): Boolean {
+        detach()
+        return false
+    }
+
+    override fun onDestroy() {
+        detach()
+        scope.cancel()
+        super.onDestroy()
+    }
+}
+
+internal fun hyperCarKey(usage: Int): Int? = when (usage) {
+    0x30001 -> KeyEvent.KEYCODE_BACK
+    0x30002 -> KeyEvent.KEYCODE_DPAD_CENTER
+    0x30003, 0x30007 -> KeyEvent.KEYCODE_DPAD_LEFT
+    0x30004, 0x30008 -> KeyEvent.KEYCODE_DPAD_RIGHT
+    0x30005 -> KeyEvent.KEYCODE_DPAD_UP
+    0x30006 -> KeyEvent.KEYCODE_DPAD_DOWN
+    0xb0, 0xb9 -> KeyEvent.KEYCODE_MEDIA_PLAY
+    0xb1 -> KeyEvent.KEYCODE_MEDIA_PAUSE
+    0xb3 -> KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+    0xb4 -> KeyEvent.KEYCODE_MEDIA_REWIND
+    0xb5 -> KeyEvent.KEYCODE_MEDIA_NEXT
+    0xb6 -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+    0xb7 -> KeyEvent.KEYCODE_MEDIA_STOP
+    0xcd -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+    0xb0020 -> KeyEvent.KEYCODE_CALL
+    0xb0026 -> KeyEvent.KEYCODE_ENDCALL
+    0xcf -> KeyEvent.KEYCODE_VOICE_ASSIST
+    else -> null
+}

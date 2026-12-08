@@ -40,6 +40,23 @@ object MediaKeys {
     private var appContext: Context? = null
     private var target: Target? = null
     private var session: MediaKeySession? = null
+    private val projectedKeys = mutableMapOf<Int, Any>()
+
+    /** Keep both UIBC edges on the same negotiated transport. */
+    internal fun tapFromProjection(code: Int) {
+        val current = target?.takeIf { it.keysReady && !it.retired } ?: return
+        val tap = Any()
+        if (projectedKeys.put(code, tap) != null) {
+            current.send(HiSightInput.Key(HiSightInput.Key.Action.UP, code, 0))
+        }
+        current.send(HiSightInput.Key(HiSightInput.Key.Action.DOWN, code, 0))
+        main.postDelayed({
+            if (target === current && projectedKeys[code] === tap) {
+                projectedKeys.remove(code)
+                current.send(HiSightInput.Key(HiSightInput.Key.Action.UP, code, 0))
+            }
+        }, 32)
+    }
 
     /** 这次连接可以发键了（手机选回了按键事件、接受了 PLAY）。 */
     fun ready(context: Context, target: Target) {
@@ -52,6 +69,7 @@ object MediaKeys {
                 forwarder.ready = false
             }
             this.target = target
+            projectedKeys.clear()
             target.keysReady = true
             forwarder.ready = true
             Log.i(TAG, "按键已就绪（${target.label}）：方向盘、媒体键转给手机；替手机拿着媒体焦点：${yesNo(target.mediaFocus)}")
@@ -67,6 +85,7 @@ object MediaKeys {
             target.mediaFocus = false
             if (this.target !== target) return@post
             this.target = null
+            projectedKeys.clear()
             forwarder.ready = false
             Log.i(TAG, "按键停用（${target.label}）：连接结束，媒体键交还车机")
             updateSession("连接结束")

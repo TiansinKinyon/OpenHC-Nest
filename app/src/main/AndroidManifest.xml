@@ -76,6 +76,7 @@
 
     <!-- 比亚迪车机「选择禁止后台启动项」对话框：安卓 11 起要声明，才查得到车机上有没有它（设置 → 启动）。 -->
     <queries>
+        <package android:name="io.github.hypercar" />
         <intent>
             <action android:name="android.intent.action.BYD_APPSTARTMANAGEMENT" />
         </intent>
@@ -145,6 +146,7 @@
             android:name=".wireless.WirelessService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <service android:name=".bridge.HyperCarService" android:exported="true" />
 
         <!--
             蓝牙连上自动连接：手机的经典蓝牙连上 / 断开车机时，由系统广播叫醒本应用。默认不启用，设置里打开

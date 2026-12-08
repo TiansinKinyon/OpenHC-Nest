@@ -5,14 +5,19 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.Window
 import android.widget.FrameLayout
+import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 import io.github.gcbond.openhc.platform.media.TouchMapper
@@ -70,6 +75,35 @@ class ProjectionView @JvmOverloads constructor(
     private var videoWidth = 0
     private var videoHeight = 0
     private var barsHidden = false
+    private var copyingCluster = false
+    private val clusterCapture = object : Runnable {
+        override fun run() {
+            if (!isAttachedToWindow) return
+            if (Build.VERSION.SDK_INT >= 26) captureClusterFrame()
+            postDelayed(this, 1_000)
+        }
+    }
+
+    @androidx.annotation.RequiresApi(26)
+    private fun captureClusterFrame() {
+        val target = HyperCarLink.clusterFrame ?: return
+        if (copyingCluster || !isShown || !surfaceView.holder.surface.isValid ||
+            surfaceView.width <= 0 || surfaceView.height <= 0) return
+        val scale = minOf(1f, 640f / surfaceView.width, 360f / surfaceView.height)
+        val bitmap = Bitmap.createBitmap((surfaceView.width * scale).toInt().coerceAtLeast(1),
+            (surfaceView.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        copyingCluster = true
+        try {
+            PixelCopy.request(surfaceView, bitmap, { result ->
+                copyingCluster = false
+                if (result == PixelCopy.SUCCESS && isAttachedToWindow && HyperCarLink.clusterFrame === target) target(bitmap)
+                else bitmap.recycle()
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: IllegalArgumentException) {
+            copyingCluster = false
+            bitmap.recycle()
+        }
+    }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -158,10 +192,12 @@ class ProjectionView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        post(clusterCapture)
         if (immersive) hideSystemBars()
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(clusterCapture)
         releaseTouches()
         restoreSystemBars()
         super.onDetachedFromWindow()

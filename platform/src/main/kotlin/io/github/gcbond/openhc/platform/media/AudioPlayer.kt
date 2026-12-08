@@ -29,6 +29,7 @@ class AudioPlayer(
     private val listener: Listener = Listener { },
     val tuning: AudioTuning = AudioTuning(),
     val usage: AudioUsage = AudioUsage.MEDIA,
+    private val standardTrack: Boolean = false,
 ) : Closeable {
 
     enum class Encoding { PCM_16, AAC }
@@ -282,7 +283,8 @@ class AudioPlayer(
         }
         val requested = tuning.trackBytes(sampleRate, frameBytes, minimum)
         val built = try {
-            PcmTrack.build(usage, tuning.streamFor(usage), sampleRate, mask, requested, tuning.lowLatency)
+            val stream = if (standardTrack) AudioStreamChoice.AUTO else tuning.streamFor(usage)
+            PcmTrack.build(usage, stream, sampleRate, mask, requested, tuning.lowLatency, standardAttributes = standardTrack)
         } catch (e: Exception) {
             fatal("建不起 AudioTrack：${e.javaClass.simpleName}：${e.message}")
             return null

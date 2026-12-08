@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.core.dmsdp.audio.MicCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.MicEvent
 import io.github.gcbond.openhc.core.dmsdp.audio.MicParameters
@@ -17,6 +18,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.update
 
 /** 录音权限。 */
 internal object MicPermission {
@@ -46,6 +48,8 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     private var capture: MicCapture? = null
     private var encoder: MicAacEncoder? = null
     private var current: MicParameters? = null
+    private var external = false
+    private val pendingExternal = AtomicInteger()
 
     private val inFlight = AtomicInteger()
     private val sent = AtomicLong()
@@ -60,9 +64,28 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         Log.i(TAG, "[$attemptId] $event")
         when (event) {
             is MicEvent.Started -> post { start(event.parameters) }
-            is MicEvent.ParametersChanged -> post { if (capture != null) start(event.parameters) }
+            is MicEvent.ParametersChanged -> post { if (current != null) start(event.parameters) }
             is MicEvent.Stopped -> post { stop("麦克风会话结束（${event.reason.label}）") }
             else -> Unit
+        }
+    }
+
+    fun externalPcm(data: ByteArray, rate: Int) {
+        if (closed || !HyperCarLink.attached || !HyperCarLink.state.value.recording ||
+            pendingExternal.get() >= MAX_IN_FLIGHT) return
+        pendingExternal.incrementAndGet()
+        post {
+            try {
+                val parameters = current ?: return@post
+                if (!HyperCarLink.attached) return@post
+                if (!external) start(parameters)
+                if (!external) return@post
+                val pcm = convertVehiclePcm(data, rate, parameters.sampleRate, parameters.channels)
+                if (pcm.isEmpty()) return@post
+                if (parameters.codec == MicCodec.PCM) send(pcm) else encoder?.encode(pcm, pcm.size)
+            } finally {
+                pendingExternal.decrementAndGet()
+            }
         }
     }
 
@@ -92,6 +115,21 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     private fun start(parameters: MicParameters) {
         stop(null)
         if (closed) return
+        if (HyperCarLink.attached) {
+            if (parameters.bitsPerSample != 16 || parameters.channels !in 1..2) return
+            if (parameters.codec == MicCodec.AAC) {
+                encoder = runCatching {
+                    MicAacEncoder(parameters.sampleRate, parameters.channels) { frame -> send(frame) }
+                }.getOrElse {
+                    Log.w(TAG, "[$attemptId] 外部麦克风 AAC 编码不可用：${it.message}")
+                    return
+                }
+            }
+            current = parameters
+            external = true
+            HyperCarLink.state.update { it.copy(recording = true) }
+            return
+        }
         if (!MicPermission.granted(app)) {
             Log.w(TAG, "[$attemptId] 没有录音权限，车机麦克风不开（手机那头会听不到）")
             return
@@ -124,14 +162,16 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         }
         capture = created
         current = parameters
+        HyperCarLink.state.update { it.copy(recording = true) }
         Log.i(TAG, "[$attemptId] 开始采集：$format，交 ${parameters.codec.label}")
     }
 
     private fun stop(why: String?) {
-        val running = capture ?: return
+        if (current == null) return
+        val running = capture
         capture = null
         // 先停采集（等采集线程退出），再关编码器：编码只在采集线程上调用。
-        running.close()
+        running?.close()
         encoder?.let {
             Log.i(TAG, "[$attemptId] AAC 编码：送入 ${it.chunks} 块、丢 ${it.dropped} 块、交出 ${it.frames} 帧")
             it.close()
@@ -141,6 +181,8 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
             Log.i(TAG, "[$attemptId] 停止采集：$why；共交出 ${sent.get()} 块，协议线程忙丢掉 ${dropped.get()} 块（${current ?: ""}）")
         }
         current = null
+        external = false
+        HyperCarLink.state.update { it.copy(recording = false) }
     }
 
     /** 采集线程上：投递到协议线程。在途太多就丢这一块。 */
@@ -166,5 +208,21 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         /** 每这么多块记一行统计（PCM 约 10 秒）。 */
         const val STATS_EVERY = 500L
         const val CLOSE_WAIT_MILLIS = 2_000L
+    }
+}
+
+/** CarPlay supplies mono, little-endian PCM16. Repeat each sample for a stereo HiCar stream. */
+internal fun convertVehiclePcm(pcm: ByteArray, sourceRate: Int, targetRate: Int, channels: Int): ByteArray {
+    if (sourceRate == targetRate && channels == 1) return pcm
+    val frames = pcm.size / 2 * targetRate.toLong() / sourceRate
+    return ByteArray(frames.toInt() * channels * 2).also { output ->
+        for (frame in 0 until frames.toInt()) {
+            val source = (frame * sourceRate.toLong() / targetRate).toInt() * 2
+            for (channel in 0 until channels) {
+                val target = (frame * channels + channel) * 2
+                output[target] = pcm[source]
+                output[target + 1] = pcm[source + 1]
+            }
+        }
     }
 }

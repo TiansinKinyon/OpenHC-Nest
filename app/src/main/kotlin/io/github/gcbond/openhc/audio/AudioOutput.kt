@@ -6,6 +6,9 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioBus
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEndReason
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent
+import io.github.gcbond.openhc.bridge.HyperCarLink
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicInteger
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioPacket
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioRoute
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
@@ -68,6 +71,7 @@ internal class AudioOutput(
     private var focus: AudioFocusController? = null
     private var closed = false
     private var muted = 0L
+    private val playingMediaStreams = AtomicInteger()
 
     /**
      * 一个播放器对应的一路声音。[lane] 是这一路的编号（[AudioPacket.lane]，见 [AudioBus.lane]）：手机往一路声音里混进
@@ -102,6 +106,10 @@ internal class AudioOutput(
         fun sound(on: Boolean) {
             if (on == sounding || (on && finished)) return
             sounding = on
+            if (usage == AudioUsage.MEDIA) {
+                playingMediaStreams.addAndGet(if (on) 1 else -1)
+                HyperCarLink.state.update { it.copy(playing = playingMediaStreams.get() > 0) }
+            }
             val controller = focusController() ?: return
             if (on) controller.soundStarted(usage) else controller.soundStopped(usage)
         }
@@ -128,7 +136,14 @@ internal class AudioOutput(
                     PhoneCallPhase.ACTIVE -> AudioFocusPolicy.CallPhase.ACTIVE
                     null -> null
                 }
-                if (phase != null) focusController()?.callStateChanged(phase)
+                if (phase != null) {
+                    focusController()?.callStateChanged(phase)
+                    HyperCarLink.state.update { it.copy(call = when (event.phase) {
+                        PhoneCallPhase.RINGING -> 2
+                        PhoneCallPhase.ACTIVE -> 4
+                        else -> 0
+                    }) }
+                }
             }
             is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active)
             is AudioEvent.StreamRouted ->
@@ -206,6 +221,7 @@ internal class AudioOutput(
             streams.values.toList().also { streams.clear() }
         }
         for (stream in all) stream.finish()
+        HyperCarLink.state.update { it.copy(call = 0, playing = false) }
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
         synchronized(lock) { capture }?.close()
@@ -313,7 +329,14 @@ internal class AudioOutput(
         val usage = usageOf(packet.route)
         val stream = Stream(key, usage)
         val cushioned = wireless && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
-        stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage)
+        val projected = HyperCarLink.attached
+        val trackUsage = if (projected) when (usage) {
+            AudioUsage.ASSISTANT -> AudioUsage.NAVIGATION
+            AudioUsage.CALL, AudioUsage.RINGTONE -> AudioUsage.MEDIA
+            else -> usage
+        } else usage
+        stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning,
+            trackUsage, standardTrack = projected)
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         Log.i(

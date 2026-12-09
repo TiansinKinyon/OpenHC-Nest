@@ -64,6 +64,10 @@ internal object CarHome {
                 Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：OpenHC 不在前台，不用处理")
                 return@post
             }
+            if (io.github.gcbond.openhc.bridge.HyperCarLink.returnToCar?.invoke() == true) {
+                Log.i(TAG, "（$label）已请求 HyperCar 返回车机，保留 HiCar 会话")
+                return@post
+            }
             try {
                 front.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：回车机桌面，连接保持")

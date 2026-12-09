@@ -31,6 +31,7 @@ internal object HyperCarLink {
     @Volatile var attached = false
     val state = MutableStateFlow(Status())
     var clusterFrame: ((Bitmap) -> Unit)? = null
+    var returnToCar: (() -> Boolean)? = null
 
     data class Status(val call: Int = 0, val recording: Boolean = false, val playing: Boolean = false)
 }
@@ -75,7 +76,7 @@ class HyperCarService : Service() {
         if (hyperCarUid < 0 || msg.sendingUid != hyperCarUid) return true
         val reply = msg.replyTo ?: return true
         if (msg.what == Wire.ATTACH && msg.arg1 == Wire.VERSION) {
-            attach(reply)
+            attach(reply, msg.arg2 and Wire.CAP_RETURN_TO_CAR != 0)
             return true
         }
         if (peer?.binder != reply.binder) return true
@@ -111,13 +112,21 @@ class HyperCarService : Service() {
         else app.wirelessIfCreated?.projectionFocus(taken)
     }
 
-    private fun attach(reply: Messenger) {
+    private fun attach(reply: Messenger, returnToCarSupported: Boolean) {
         detach()
         val recipient = IBinder.DeathRecipient { main.post { if (peer?.binder == reply.binder) detach() } }
         if (runCatching { reply.binder.linkToDeath(recipient, 0) }.isFailure) return
         peer = reply
         death = recipient
         HyperCarLink.attached = true
+        HyperCarLink.returnToCar = if (returnToCarSupported) {
+            {
+                if (peer === reply && linked) {
+                    send(Wire.RETURN_TO_CAR, 0)
+                    true
+                } else false
+            }
+        } else null
         HyperCarLink.clusterFrame = { bitmap ->
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 try {
@@ -164,6 +173,7 @@ class HyperCarService : Service() {
         audioTaken = null
         HyperCarLink.attached = false
         HyperCarLink.clusterFrame = null
+        HyperCarLink.returnToCar = null
     }
 
     override fun onUnbind(intent: Intent): Boolean {

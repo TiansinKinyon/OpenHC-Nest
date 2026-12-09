@@ -32,8 +32,16 @@ internal object HyperCarLink {
     val state = MutableStateFlow(Status())
     var clusterFrame: ((Bitmap) -> Unit)? = null
     var returnToCar: (() -> Boolean)? = null
+    @Volatile var assistantPcm: ((ByteArray, Int, Int, Int, Int) -> Boolean)? = null
+    @Volatile var callPcm: ((ByteArray, Int, Int, Int, Int) -> Boolean)? = null
 
-    data class Status(val call: Int = 0, val recording: Boolean = false, val playing: Boolean = false)
+    data class Status(
+        val call: Int = 0,
+        val recording: Boolean = false,
+        val playing: Boolean = false,
+        val keysReady: Boolean = false,
+        val assistant: Boolean = false,
+    )
 }
 
 /** Session messages are accepted only from the HyperCar UID and its current reply Binder. */
@@ -42,10 +50,12 @@ class HyperCarService : Service() {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val messenger = Messenger(main)
     private val app get() = application as OpenHcApp
-    private var peer: Messenger? = null
+    @Volatile private var peer: Messenger? = null
     private var death: IBinder.DeathRecipient? = null
     private var audioTaken: Boolean? = null
-    private var linked = false
+    @Volatile private var linked = false
+    private var statusSupported = false
+    @Volatile private var callAudioActive = false
     private val hyperCarUid by lazy {
         runCatching { packageManager.getApplicationInfo(Wire.HYPERCAR, 0).uid }.getOrDefault(-1)
     }
@@ -60,12 +70,14 @@ class HyperCarService : Service() {
                 if (peer == null) return@collect
                 if (linked != connected) {
                     linked = connected
+                    if (!linked) callAudioActive = false
                     send(Wire.LINK, if (linked) 1 else 0)
                     if (linked) audioTaken?.let(::publishFocus)
                 }
                 send(Wire.CALL, status.call)
                 send(Wire.RECORDING, if (status.recording) 1 else 0)
                 sendPlayback(status.playing)
+                publishStatus(status)
             }
         }
     }
@@ -76,7 +88,7 @@ class HyperCarService : Service() {
         if (hyperCarUid < 0 || msg.sendingUid != hyperCarUid) return true
         val reply = msg.replyTo ?: return true
         if (msg.what == Wire.ATTACH && msg.arg1 == Wire.VERSION) {
-            attach(reply, msg.arg2 and Wire.CAP_RETURN_TO_CAR != 0)
+            attach(reply, msg.arg2)
             return true
         }
         if (peer?.binder != reply.binder) return true
@@ -95,12 +107,17 @@ class HyperCarService : Service() {
                 audioTaken = msg.arg1 != 0
                 if (linked) publishFocus(msg.arg1 != 0)
             }
+            Wire.OPENHC_CALL_AUDIO_ACTIVE -> callAudioActive = linked && msg.arg1 != 0
             Wire.MICROPHONE -> if (linked && msg.arg2 == 0 && msg.arg1 in 8_000..48_000) {
                 val pcm = msg.data.getByteArray("pcm")
                 val sentAt = msg.data.getLong("sentAtMs", Long.MIN_VALUE)
                 val now = SystemClock.elapsedRealtime()
                 if (pcm != null && pcm.size in 2..Wire.MAX_PCM && pcm.size % 2 == 0 && sentAt in (now - 500)..now) {
-                    app.connection.sendProjectionMic(pcm, msg.arg1)
+                    if (app.connection.state.value.phase == Phase.PROJECTING) {
+                        app.connection.sendProjectionMic(pcm, msg.arg1)
+                    } else {
+                        app.wirelessIfCreated?.sendProjectionMic(pcm, msg.arg1)
+                    }
                 }
             }
         }
@@ -112,14 +129,28 @@ class HyperCarService : Service() {
         else app.wirelessIfCreated?.projectionFocus(taken)
     }
 
-    private fun attach(reply: Messenger, returnToCarSupported: Boolean) {
+    private fun attach(reply: Messenger, capabilities: Int) {
         detach()
         val recipient = IBinder.DeathRecipient { main.post { if (peer?.binder == reply.binder) detach() } }
         if (runCatching { reply.binder.linkToDeath(recipient, 0) }.isFailure) return
         peer = reply
         death = recipient
+        statusSupported = capabilities and Wire.CAP_OPENHC_STATUS != 0
         HyperCarLink.attached = true
-        HyperCarLink.returnToCar = if (returnToCarSupported) {
+        if (capabilities and Wire.CAP_OPENHC_ASSISTANT_AUDIO != 0) {
+            HyperCarLink.assistantPcm = stream@{ data, offset, length, rate, channels ->
+                if (peer !== reply || !linked || rate !in 8_000..48_000 || channels !in 1..2) return@stream false
+                sendPcm(reply, Wire.OPENHC_ASSISTANT_PCM, data, offset, length, rate, channels)
+            }
+        }
+        if (capabilities and Wire.CAP_OPENHC_CALL_AUDIO != 0) {
+            HyperCarLink.callPcm = stream@{ data, offset, length, rate, channels ->
+                if (peer !== reply || !linked || HyperCarLink.state.value.call != 4 ||
+                    rate !in 8_000..48_000 || channels !in 1..2) return@stream false
+                sendPcm(reply, Wire.OPENHC_CALL_PCM, data, offset, length, rate, channels) && callAudioActive
+            }
+        }
+        HyperCarLink.returnToCar = if (capabilities and Wire.CAP_RETURN_TO_CAR != 0) {
             {
                 if (peer === reply && linked) {
                     send(Wire.RETURN_TO_CAR, 0)
@@ -152,10 +183,35 @@ class HyperCarService : Service() {
         send(Wire.CALL, if (linked) HyperCarLink.state.value.call else 0)
         send(Wire.RECORDING, if (linked && HyperCarLink.state.value.recording) 1 else 0)
         sendPlayback(linked && HyperCarLink.state.value.playing)
+        publishStatus(if (linked) HyperCarLink.state.value else HyperCarLink.Status())
+    }
+
+    private fun publishStatus(status: HyperCarLink.Status) {
+        if (!statusSupported) return
+        val keys = if (status.keysReady) Wire.OPENHC_KEYS_READY else 0
+        val assistant = if (status.assistant) Wire.OPENHC_ASSISTANT_ACTIVE else 0
+        send(Wire.OPENHC_STATUS, keys or assistant)
     }
 
     private fun sendPlayback(playing: Boolean) {
         send(Wire.MUSIC, if (playing) 1 else 0, Bundle().apply { putBoolean("playing", playing) })
+    }
+
+    private fun sendPcm(client: Messenger, what: Int, data: ByteArray, offset: Int, length: Int, rate: Int, channels: Int): Boolean {
+        if (length <= 0 || length % (channels * 2) != 0) return false
+        var start = offset
+        val end = offset + length
+        while (start < end) {
+            val next = (start + Wire.MAX_PCM).coerceAtMost(end)
+            val message = Message.obtain(null, what, rate, channels)
+            message.data = Bundle().apply {
+                putByteArray("pcm", data.copyOfRange(start, next))
+                putLong("sentAtMs", SystemClock.elapsedRealtime())
+            }
+            if (runCatching { client.send(message) }.isFailure) return false
+            start = next
+        }
+        return true
     }
 
     private fun send(what: Int, value: Int, data: Bundle? = null) {
@@ -170,10 +226,14 @@ class HyperCarService : Service() {
         death?.let { runCatching { client.binder.unlinkToDeath(it, 0) } }
         death = null
         linked = false
+        statusSupported = false
+        callAudioActive = false
         audioTaken = null
         HyperCarLink.attached = false
         HyperCarLink.clusterFrame = null
         HyperCarLink.returnToCar = null
+        HyperCarLink.assistantPcm = null
+        HyperCarLink.callPcm = null
     }
 
     override fun onUnbind(intent: Intent): Boolean {

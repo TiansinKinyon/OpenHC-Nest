@@ -16,6 +16,8 @@ import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.audio.AudioOutput
+import io.github.gcbond.openhc.audio.MicInput
+import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
 import io.github.gcbond.openhc.connection.BluetoothSource
 import io.github.gcbond.openhc.connection.CarHome
@@ -399,6 +401,10 @@ class WirelessController(
         }
     }
 
+    internal fun sendProjectionMic(pcm: ByteArray, rate: Int) {
+        inputTarget?.takeUnless { it.tearingDown }?.mic?.externalPcm(pcm, rate)
+    }
+
     fun sendInput(input: HiSightInput) {
         val current = inputTarget ?: return
         if (!current.inputReady) return
@@ -536,7 +542,8 @@ class WirelessController(
         io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
-        val audio = AudioPreferences(app).toSettings()
+        val audioPrefs = AudioPreferences(app)
+        val audio = audioPrefs.toSettings()
         val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
         if (kind == Kind.AUTO && beacon == null) {
             return blocked(kind, WirelessNotice.StartFailed("发不了 BLE 广播"), AutoHold.ADVERTISING_UNSUPPORTED)
@@ -552,6 +559,7 @@ class WirelessController(
                 mediaKeyInput = MediaKeyPreferences(app).enabled || io.github.gcbond.openhc.bridge.HyperCarLink.attached,
                 timeouts = WirelessNetworkPlan.timeouts(),
                 audio = audio,
+                mic = audioPrefs.micSettings(HyperCarLink.attached),
             )
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("配置不合法：${e.message}"), AutoHold.START_FAILED)
@@ -975,7 +983,8 @@ class WirelessController(
             wireless = true,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
         ) { change -> runner.submit { bridge.sendAudioFocus(change) } }
-        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio)
+        val mic = MicInput(app, AUDIO_ID_BASE + id)
+        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events -> RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id") },
@@ -1019,6 +1028,14 @@ class WirelessController(
             { event -> onProtocolEvent(this, event) },
             SocketRunner.Options(threadName = "OpenHC-Wireless-$id", log = { Log.i(TAG, "[$id] 执行器：$it") }),
         )
+        init {
+            mic.attach { bytes, done ->
+                runner.submit { now ->
+                    done()
+                    bridge.sendMicAudio(bytes, now)
+                }
+            }
+        }
         val causes = WirelessEndTracker()
         var touchNegotiated = false
         var keyNegotiated = false
@@ -1208,6 +1225,7 @@ class WirelessController(
         current.runner.close()
         // 2. 声音、解码器：执行器停了就不会再有回调；关闭超时、强行放弃时协议线程可能还在建解码器，见 [Attempt.decoderLock]。
         current.audio.close()
+        current.mic.close()
         val decoder = synchronized(current.decoderLock) {
             current.sink.target = null
             mutableDecoder.value = null

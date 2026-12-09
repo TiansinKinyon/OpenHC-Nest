@@ -746,6 +746,19 @@ class WirelessReceiverSessionTest {
         assertTrue(Regex("[0-9]{6}").matches(random.pinCode))
     }
 
+    @Test
+    fun wifiPhaseDeclaresMicrophoneOnlyWhenConfigured() {
+        val base = WirelessSynthetic.config()
+        val configured = WirelessReceiverConfig(
+            Synthetic.IDENTITY, Synthetic.BLUETOOTH, base.display, base.trustStore, mic = MicSettings(),
+        )
+        val host = "192.168.49.1"
+        val phone = "192.168.49.2"
+        assertEquals(configured.mic?.profile, configured.wifiPhaseConfig(host).dmsdpConfig(phone).mic?.profile)
+        assertTrue(configured.wifiPhaseConfig(host).dmsdpConfig(phone).mic != null)
+        assertEquals(null, base.wifiPhaseConfig(host).dmsdpConfig(phone).mic)
+    }
+
     // ---------------- 车机主动回连 ----------------
 
     @Test

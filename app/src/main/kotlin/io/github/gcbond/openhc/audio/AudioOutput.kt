@@ -145,7 +145,10 @@ internal class AudioOutput(
                     }) }
                 }
             }
-            is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active)
+            is AudioEvent.PhoneVoiceState -> {
+                focusController()?.assistantStateChanged(event.active)
+                HyperCarLink.state.update { it.copy(assistant = event.active) }
+            }
             is AudioEvent.StreamRouted ->
                 if (event.unknownUsage) Log.w(TAG, "[$attemptId] SSRC ${event.ssrc} 带的用途 ${event.usage} 不认识，按媒体放")
             is AudioEvent.CodecVerdict -> onVerdict(event)
@@ -221,7 +224,7 @@ internal class AudioOutput(
             streams.values.toList().also { streams.clear() }
         }
         for (stream in all) stream.finish()
-        HyperCarLink.state.update { it.copy(call = 0, playing = false) }
+        HyperCarLink.state.update { it.copy(call = 0, playing = false, assistant = false) }
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
         synchronized(lock) { capture }?.close()
@@ -336,7 +339,15 @@ internal class AudioOutput(
             else -> usage
         } else usage
         stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning,
-            trackUsage, standardTrack = projected)
+            trackUsage, standardTrack = projected, outputPcm = when (usage) {
+                AudioUsage.ASSISTANT -> { data, offset, length, rate, channels ->
+                    HyperCarLink.assistantPcm?.invoke(data, offset, length, rate, channels) == true
+                }
+                AudioUsage.CALL -> { data, offset, length, rate, channels ->
+                    HyperCarLink.callPcm?.invoke(data, offset, length, rate, channels) == true
+                }
+                else -> null
+            })
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         Log.i(

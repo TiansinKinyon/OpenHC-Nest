@@ -4,6 +4,7 @@ import io.github.gcbond.openhc.core.auth.AccessoryAuthenticatorFactory
 import io.github.gcbond.openhc.core.auth.HiCarAuthSession
 import io.github.gcbond.openhc.core.auth.KotlinAccessoryAuthenticator
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
+import io.github.gcbond.openhc.core.dmsdp.audio.MicStreamListener
 import io.github.gcbond.openhc.core.nearby.DataChannelRefusal
 import io.github.gcbond.openhc.core.nearby.NearbyAction
 import io.github.gcbond.openhc.core.nearby.NearbyEvent
@@ -82,6 +83,7 @@ internal interface BluetoothNearbyLayer {
 internal class ProductionWirelessLayers(
     private val config: WirelessReceiverConfig,
     private val audio: AudioStreamListener = AudioStreamListener.NONE,
+    private val mic: MicStreamListener = MicStreamListener.NONE,
 ) : WirelessLayers {
     override fun bluetoothNearby(initiator: Boolean): BluetoothNearbyLayer = BluetoothNearbyAdapter(
         NearbySession(
@@ -100,7 +102,7 @@ internal class ProductionWirelessLayers(
         }
     }
 
-    override fun wifiPhase(config: ReceiverConfig): Layers = WifiPhaseLayers(config, ProductionLayers(config, audio))
+    override fun wifiPhase(config: ReceiverConfig): Layers = WifiPhaseLayers(config, ProductionLayers(config, audio, mic))
 }
 
 /** WiFi 阶段：nearby 换成 WiFi 控制通道（车机先当一次握手发起方、不报 TLV7），其余各层与有线相同。 */

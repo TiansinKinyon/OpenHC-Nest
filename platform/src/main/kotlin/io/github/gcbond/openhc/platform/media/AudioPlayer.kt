@@ -30,6 +30,7 @@ class AudioPlayer(
     val tuning: AudioTuning = AudioTuning(),
     val usage: AudioUsage = AudioUsage.MEDIA,
     private val standardTrack: Boolean = false,
+    private val outputPcm: ((ByteArray, Int, Int, Int, Int) -> Boolean)? = null,
 ) : Closeable {
 
     enum class Encoding { PCM_16, AAC }
@@ -143,6 +144,7 @@ class AudioPlayer(
     private var trackChannels = 0
     private var trackFrameBytes = 4
     private var framesWritten = 0L
+    private var projectedWriteAt = 0L
     private var playing = false
     private var started = false
     private var dead = false
@@ -359,6 +361,11 @@ class AudioPlayer(
                 emit(Event.Resumed(buffered))
             }
         }
+        if (writeProjectionPcm(data, offset, length)) {
+            projectedWriteAt = System.nanoTime()
+            return
+        }
+        projectedWriteAt = 0L
         var done = 0
         while (done < length && !closed) {
             val n = t.write(data, offset + done, length - done, AudioTrack.WRITE_BLOCKING)
@@ -370,6 +377,23 @@ class AudioPlayer(
             done += n
         }
         framesWritten += done / trackFrameBytes
+    }
+
+    private fun writeProjectionPcm(data: ByteArray, offset: Int, length: Int): Boolean {
+        val output = outputPcm ?: return false
+        if (length % trackFrameBytes != 0) return false
+        val volume = requestedVolume
+        if (volume == 1f) return output(data, offset, length, trackRate, trackChannels)
+        val scaled = ByteArray(length)
+        if (volume > 0f) {
+            for (i in 0 until length step 2) {
+                val sample = (data[offset + i].toInt() and 255) or (data[offset + i + 1].toInt() shl 8)
+                val value = (sample * volume).toInt()
+                scaled[i] = value.toByte()
+                scaled[i + 1] = (value shr 8).toByte()
+            }
+        }
+        return output(scaled, 0, scaled.size, trackRate, trackChannels)
     }
 
     /** 调用方要的音量变了（或刚建好音轨，[force]）就设到音轨上。 */
@@ -389,6 +413,7 @@ class AudioPlayer(
     private fun checkStarved() {
         val t = track ?: return
         if (!playing || queue.bufferedFrames > 0) return
+        if (projectedWriteAt != 0L && System.nanoTime() - projectedWriteAt < 150_000_000L) return
         val head = t.playbackHeadPosition.toLong() and UINT32
         val left = (framesWritten - head) and UINT32
         if (left > trackRate.toLong() * LOW_WATER_MILLIS / 1000) return

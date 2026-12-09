@@ -85,6 +85,8 @@ class WirelessRunnerBridge(
     /** 把车机的音频焦点变化告诉手机，见 [WirelessReceiverSession.sendAudioFocus]；在协议线程上调用。 */
     fun sendAudioFocus(change: CarAudioFocus): List<SessionOutput> = route(session.sendAudioFocus(change))
 
+    fun sendMicAudio(data: ByteArray, nowMillis: Long): List<SessionOutput> = route(session.sendMicAudio(data, nowMillis))
+
     private fun route(outputs: List<WirelessOutput>): List<SessionOutput> {
         backlog.addAll(outputs)
         return if (drainScheduled) emptyList() else drain()

@@ -4,12 +4,14 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.session.SessionAction
 import io.github.gcbond.openhc.core.session.SessionOutput
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.MediaKeyForwarder
 import io.github.gcbond.openhc.platform.media.MediaKeySession
+import kotlinx.coroutines.flow.update
 
 /**
  * 车机的方向盘、媒体键转给手机（全进程唯一；有线和无线同时只有一个连接）。日志标签 `OpenHC-Keys`。
@@ -71,6 +73,7 @@ object MediaKeys {
             this.target = target
             projectedKeys.clear()
             target.keysReady = true
+            HyperCarLink.state.update { it.copy(keysReady = true) }
             forwarder.ready = true
             Log.i(TAG, "按键已就绪（${target.label}）：方向盘、媒体键转给手机；替手机拿着媒体焦点：${yesNo(target.mediaFocus)}")
             updateSession("按键就绪")
@@ -85,6 +88,7 @@ object MediaKeys {
             target.mediaFocus = false
             if (this.target !== target) return@post
             this.target = null
+            HyperCarLink.state.update { it.copy(keysReady = false) }
             projectedKeys.clear()
             forwarder.ready = false
             Log.i(TAG, "按键停用（${target.label}）：连接结束，媒体键交还车机")

@@ -29,11 +29,11 @@ class WirelessPreferences(context: Context) {
         set(value) = prefs.edit { putBoolean(KEY_CONNECT_ON_BLUETOOTH, value) }
 
     /**
-     * 无线方式选「WiFi 直连」（默认关，即车机开热点；试验）：手机认证通过后车机建 WiFi 直连组让手机加入、不开本地热点，
+     * 无线方式默认选「WiFi 直连」：手机认证通过后车机建 WiFi 直连组让手机加入、不开本地热点，
      * 优先 5 GHz。下一次无线连接生效（见 [usesWifiDirect]）。
      */
     var wifiDirect: Boolean
-        get() = prefs.getBoolean(KEY_WIFI_DIRECT, false)
+        get() = prefs.getBoolean(KEY_WIFI_DIRECT, true)
         set(value) = prefs.edit { putBoolean(KEY_WIFI_DIRECT, value) }
 
     /** 下一次无线连接真的走 WiFi 直连：选了直连（没选车机自带热点），而且系统支持（[wifiDirectSupported]）。 */

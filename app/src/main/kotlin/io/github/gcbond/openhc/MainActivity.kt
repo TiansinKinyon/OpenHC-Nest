@@ -263,7 +263,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         val audio = AudioPreferences(this)
-        if (audio.micEnabled && !audio.micPermissionAsked && !MicPermission.granted(this)) {
+        if (audio.micEnabled && !io.github.gcbond.openhc.bridge.HyperCarLink.attached &&
+            !audio.micPermissionAsked && !MicPermission.granted(this)) {
             audio.micPermissionAsked = true
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
             return

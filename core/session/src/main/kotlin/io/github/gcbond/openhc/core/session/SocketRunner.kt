@@ -12,6 +12,7 @@ import java.net.Socket
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -55,6 +56,8 @@ class SocketRunner(
         val threadName: String = "openhc-session",
         /** 执行器自己的诊断日志（不含收发的内容）。 */
         val log: (String) -> Unit = {},
+        /** 最长允许一次 TCP 写阻塞的时间，避免堵住整个会话线程。 */
+        val writeTimeoutMillis: Long = 10_000,
     ) {
         init {
             require(connectTimeoutMillis > 0) { "connectTimeoutMillis 必须为正" }
@@ -62,6 +65,7 @@ class SocketRunner(
             require(buffersPerConnection >= 1) { "buffersPerConnection 至少 1" }
             require(listenBacklog >= 1) { "listenBacklog 至少 1" }
             require(stopGraceMillis > 0) { "stopGraceMillis 必须为正" }
+            require(writeTimeoutMillis > 0) { "writeTimeoutMillis 必须为正" }
         }
     }
 
@@ -339,11 +343,23 @@ class SocketRunner(
 
     private fun write(action: SessionAction.Write) {
         val connection = lookup(action.id) as? ConnectionResource ?: return
+        if (connection.closed.get()) return
+        val pending = AtomicBoolean(true)
+        val deadline = writeWatchdog.schedule({
+            if (pending.compareAndSet(true, false)) connection.close()
+        }, options.writeTimeoutMillis, TimeUnit.MILLISECONDS)
+        var error: IOException? = null
         try {
             connection.socket.getOutputStream().write(action.bytes)
         } catch (e: IOException) {
-            if (!connection.closed.get()) {
-                val message = "写 ${action.bytes.size} 字节失败：${describe(e)}"
+            error = e
+        } finally {
+            val timedOut = !pending.getAndSet(false)
+            deadline.cancel(false)
+            if (timedOut) {
+                immediate.add { session.onIoError(action.id, "TCP 写超时（${options.writeTimeoutMillis} ms）", now()) }
+            } else if (error != null && !connection.closed.get()) {
+                val message = "写 ${action.bytes.size} 字节失败：${describe(error)}"
                 immediate.add { session.onIoError(action.id, message, now()) }
             }
         }
@@ -558,6 +574,10 @@ class SocketRunner(
     }
 
     private companion object {
+        val writeWatchdog = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "openhc-tcp-write-watchdog").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
+
         /** 没有定时任务时协议线程最长等多久再看一眼。 */
         const val IDLE_WAIT_MILLIS = 1_000L
 

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -32,6 +33,7 @@ class WirelessService : Service() {
     private var lastStartId = 0
     private var leaving = false
     private var lastNotification: Content? = null
+    private var projectionWakeLock: PowerManager.WakeLock? = null
 
     private val listener = WirelessController.HostListener { onControllerChanged() }
 
@@ -54,6 +56,7 @@ class WirelessService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        releaseProjectionWakeLock()
         controller.removeHostListener(listener)
         if (inForeground) controller.serviceInForeground = false
         if (!leaving) controller.onServiceDestroyed()
@@ -66,6 +69,7 @@ class WirelessService : Service() {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, build(content), foregroundType())
             inForeground = true
             controller.serviceInForeground = true
+            updateProjectionWakeLock()
             lastNotification = content
             true
         } catch (e: RuntimeException) {
@@ -83,6 +87,7 @@ class WirelessService : Service() {
             return
         }
         if (!inForeground) return
+        updateProjectionWakeLock()
         val content = Content.of(controller.state.value, controller.autoRetryPending)
         if (content == lastNotification) return
         lastNotification = content
@@ -100,12 +105,34 @@ class WirelessService : Service() {
     private fun leave() {
         if (leaving) return
         leaving = true
+        releaseProjectionWakeLock()
         if (inForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             inForeground = false
             controller.serviceInForeground = false
         }
         stopSelf(lastStartId)
+    }
+
+    private fun updateProjectionWakeLock() {
+        if (controller.state.value.phase != WirelessPhase.PROJECTING) {
+            releaseProjectionWakeLock()
+            return
+        }
+        if (projectionWakeLock?.isHeld == true) return
+        projectionWakeLock = runCatching {
+            getSystemService(PowerManager::class.java)?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "OpenHC:WirelessProjection",
+            )?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.onFailure { Log.w(TAG, "无线投屏唤醒锁不可用：${it.message}") }.getOrNull()
+    }
+
+    private fun releaseProjectionWakeLock() {
+        projectionWakeLock?.takeIf { it.isHeld }?.release()
+        projectionWakeLock = null
     }
 
     private fun createChannel() {

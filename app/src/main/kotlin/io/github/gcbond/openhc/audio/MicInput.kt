@@ -3,6 +3,7 @@ package io.github.gcbond.openhc.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.core.dmsdp.audio.MicCodec
@@ -73,9 +74,11 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
     fun externalPcm(data: ByteArray, rate: Int) {
         if (closed || !HyperCarLink.attached || !HyperCarLink.state.value.recording ||
             pendingExternal.get() >= MAX_IN_FLIGHT) return
+        val queuedAt = SystemClock.elapsedRealtime()
         pendingExternal.incrementAndGet()
-        post {
+        val accepted = post {
             try {
+                if (closed || SystemClock.elapsedRealtime() - queuedAt > MAX_EXTERNAL_QUEUE_AGE_MS) return@post
                 val parameters = current ?: return@post
                 if (!HyperCarLink.attached) return@post
                 if (!external) start(parameters)
@@ -87,6 +90,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
                 pendingExternal.decrementAndGet()
             }
         }
+        if (!accepted) pendingExternal.decrementAndGet()
     }
 
     /** 连接结束：停采集、关线程。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
@@ -98,7 +102,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         if (!worker.awaitTermination(CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) Log.w(TAG, "[$attemptId] 麦克风线程没有按时退出")
     }
 
-    private fun post(task: () -> Unit) {
+    private fun post(task: () -> Unit): Boolean =
         try {
             worker.execute {
                 try {
@@ -107,10 +111,10 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
                     Log.w(TAG, "[$attemptId] 麦克风处理出错：${e.javaClass.simpleName}：${e.message}")
                 }
             }
+            true
         } catch (e: java.util.concurrent.RejectedExecutionException) {
-            // 已经关了。
+            false
         }
-    }
 
     private fun start(parameters: MicParameters) {
         stop(null)
@@ -203,6 +207,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
 
         /** 在途上限：25 块约 0.5 秒（PCM 20ms 一块）。 */
         const val MAX_IN_FLIGHT = 25
+        const val MAX_EXTERNAL_QUEUE_AGE_MS = 250L
         const val DROP_LOG_EVERY = 50L
 
         /** 每这么多块记一行统计（PCM 约 10 秒）。 */

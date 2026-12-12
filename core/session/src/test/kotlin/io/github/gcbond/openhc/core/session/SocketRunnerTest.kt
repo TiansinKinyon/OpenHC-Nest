@@ -344,6 +344,24 @@ class SocketRunnerTest {
     }
 
     @Test
+    fun stalledTcpWriteReportsTimeoutWithoutAnExternalStop() {
+        val session = ScriptedSession()
+        val port = Box<Int>()
+        val error = Box<String>()
+        session.onStart = { listOf(SessionAction.Listen(1, SessionChannel.CONTROL, "127.0.0.1", 0, 2)) }
+        session.onListen = { _, p -> port.set(p); emptyList() }
+        session.onAccept = { id, _ -> listOf(SessionAction.Write(id, ByteArray(16 * 1024 * 1024))) }
+        session.onError = { _, message -> error.set(message); session.end() }
+        val runner = runner(session, SocketRunner.Options(threadName = prefix, writeTimeoutMillis = 500))
+        Socket().use { client ->
+            client.receiveBufferSize = 1024
+            client.connect(InetSocketAddress("127.0.0.1", port.get()))
+            assertTrue(runner.awaitTermination(5_000))
+            assertTrue(error.get().contains("TCP 写超时"))
+        }
+    }
+
+    @Test
     fun closeForcesShutdownWhenTheSessionDoesNotEnd() {
         val session = ScriptedSession()
         val port = Box<Int>()

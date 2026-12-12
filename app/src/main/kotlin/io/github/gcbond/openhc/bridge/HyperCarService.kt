@@ -55,6 +55,8 @@ class HyperCarService : Service() {
     private var audioTaken: Boolean? = null
     @Volatile private var linked = false
     private var statusSupported = false
+    private var encodingCluster = false
+    private var linkGeneration = 0L
     @Volatile private var callAudioActive = false
     private val hyperCarUid by lazy {
         runCatching { packageManager.getApplicationInfo(Wire.HYPERCAR, 0).uid }.getOrDefault(-1)
@@ -70,6 +72,7 @@ class HyperCarService : Service() {
                 if (peer == null) return@collect
                 if (linked != connected) {
                     linked = connected
+                    linkGeneration++
                     if (!linked) callAudioActive = false
                     send(Wire.LINK, if (linked) 1 else 0)
                     if (linked) audioTaken?.let(::publishFocus)
@@ -152,27 +155,30 @@ class HyperCarService : Service() {
         }
         HyperCarLink.returnToCar = if (capabilities and Wire.CAP_RETURN_TO_CAR != 0) {
             {
-                if (peer === reply && linked) {
-                    send(Wire.RETURN_TO_CAR, 0)
-                    true
-                } else false
+                peer === reply && linked && send(Wire.RETURN_TO_CAR, 0)
             }
         } else null
         HyperCarLink.clusterFrame = { bitmap ->
-            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                try {
-                    if (peer !== reply || !linked) return@launch
-                    val jpeg = withContext(Dispatchers.Default) {
-                        ByteArrayOutputStream().use {
-                            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 72, it) &&
-                                it.size() in 1..Wire.MAX_ARTWORK) it.toByteArray() else null
+            if (encodingCluster || peer !== reply || !linked) {
+                bitmap.recycle()
+            } else {
+                encodingCluster = true
+                val generation = linkGeneration
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    try {
+                        val jpeg = withContext(Dispatchers.Default) {
+                            ByteArrayOutputStream().use {
+                                if (bitmap.compress(Bitmap.CompressFormat.JPEG, 72, it) &&
+                                    it.size() in 1..Wire.MAX_ARTWORK) it.toByteArray() else null
+                            }
                         }
+                        if (jpeg != null && linked && peer === reply && generation == linkGeneration) {
+                            send(Wire.CLUSTER_FRAME, 0, Bundle().apply { putByteArray("jpeg", jpeg) })
+                        }
+                    } finally {
+                        encodingCluster = false
+                        bitmap.recycle()
                     }
-                    if (jpeg != null && linked && peer === reply) {
-                        send(Wire.CLUSTER_FRAME, 0, Bundle().apply { putByteArray("jpeg", jpeg) })
-                    }
-                } finally {
-                    bitmap.recycle()
                 }
             }
         }
@@ -214,10 +220,12 @@ class HyperCarService : Service() {
         return true
     }
 
-    private fun send(what: Int, value: Int, data: Bundle? = null) {
-        val client = peer ?: return
+    private fun send(what: Int, value: Int, data: Bundle? = null): Boolean {
+        val client = peer ?: return false
         val message = Message.obtain(null, what, value, 0).apply { if (data != null) this.data = data }
-        if (runCatching { client.send(message) }.isFailure) detach()
+        val sent = runCatching { client.send(message) }.isSuccess
+        if (!sent) detach()
+        return sent
     }
 
     private fun detach() {

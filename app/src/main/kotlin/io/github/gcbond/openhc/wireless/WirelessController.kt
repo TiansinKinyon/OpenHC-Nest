@@ -540,7 +540,7 @@ class WirelessController(
             return blocked(kind, WirelessNotice.StartFailed("屏幕参数不对：${e.message}"), AutoHold.START_FAILED)
         }
         io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
-        Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
+        Log.i(TAG, "画布 ${display.width}x${display.height} dpi ${display.dpi}（界面大小 ${settings.uiScalePercent}%，全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audioPrefs = AudioPreferences(app)
         val audio = audioPrefs.toSettings()

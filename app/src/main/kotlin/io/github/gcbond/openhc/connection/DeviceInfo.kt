@@ -6,7 +6,9 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.util.DisplayMetrics
 import android.view.Display
+import io.github.gcbond.openhc.bridge.HyperCarLink
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
+import io.github.gcbond.openhc.platform.media.FrameRatePolicy
 
 /** 从系统读车机的蓝牙地址属性和屏幕参数。 */
 internal object DeviceInfo {
@@ -26,9 +28,17 @@ internal object DeviceInfo {
         null
     }
 
-    /** 默认屏幕（车机主屏）的实际像素、DPI 和按刷新率算出的帧率。 */
+    /** 桥接时按投屏窗口所在屏幕协商，避免混用手机主屏的 DPI。 */
     fun screen(context: Context): ScreenSpec {
-        val display = (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.getDisplay(Display.DEFAULT_DISPLAY)
+        val manager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        @Suppress("DEPRECATION")
+        val target = HyperCarLink.window?.get()?.windowManager?.defaultDisplay
+        // 自动回连可能早于 Activity.onStart，此时从已绑定的虚拟屏获取参数。
+        val projection = target?.takeIf { it.isValid && it.name == "hypercar-d1" }
+            ?: if (HyperCarLink.attached && target == null) {
+                manager?.displays?.singleOrNull { it.isValid && it.name == "hypercar-d1" }
+            } else null
+        val display = projection ?: manager?.getDisplay(Display.DEFAULT_DISPLAY)
         val metrics = DisplayMetrics()
         val size = Point()
         if (display != null) {
@@ -40,11 +50,11 @@ internal object DeviceInfo {
             display.getRealMetrics(metrics)
         }
         if (size.x <= 0 || size.y <= 0) {
-            val fallback = context.resources.displayMetrics
+            val fallback = (projection?.let { context.createDisplayContext(it) } ?: context).resources.displayMetrics
             size.set(fallback.widthPixels, fallback.heightPixels)
             metrics.densityDpi = fallback.densityDpi
         }
         val dpi = if (metrics.densityDpi > 0) metrics.densityDpi else DisplayMetrics.DENSITY_DEFAULT
-        return ScreenSpec(size.x, size.y, dpi, DisplayRefreshRate.declaredFps(context))
+        return ScreenSpec(size.x, size.y, dpi, FrameRatePolicy.declaredFps(DisplayRefreshRate.of(display)))
     }
 }

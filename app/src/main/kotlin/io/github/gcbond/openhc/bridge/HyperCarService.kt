@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
 internal object HyperCarLink {
+    @Volatile var window: java.lang.ref.WeakReference<android.app.Activity>? = null
     @Volatile var attached = false
     val state = MutableStateFlow(Status())
     var clusterFrame: ((Bitmap) -> Unit)? = null
@@ -97,6 +98,19 @@ class HyperCarService : Service() {
         if (peer?.binder != reply.binder) return true
         when (msg.what) {
             Wire.DETACH -> detach()
+            Wire.OPENHC_TOUCH -> {
+                val activity = HyperCarLink.window?.get() ?: return true
+                val display = activity.window.decorView.display ?: return true
+                if (display.displayId != msg.arg1 || display.name != "hypercar-d1" ||
+                    !activity.hasWindowFocus() || activity.isFinishing) return true
+                @Suppress("DEPRECATION")
+                val event = msg.data.getParcelable<android.view.MotionEvent>("motion") ?: return true
+                try {
+                    val handled = activity.dispatchTouchEvent(event)
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN)
+                        android.util.Log.i("OpenHC-Touch", "bridge down display=${display.displayId} handled=$handled")
+                } finally { event.recycle() }
+            }
             Wire.KEY -> if (linked) {
                 val callState = HyperCarLink.state.value.call
                 val allowed = when (msg.arg1) {
@@ -184,7 +198,7 @@ class HyperCarService : Service() {
         }
         linked = app.connection.state.value.phase == Phase.PROJECTING ||
             app.wireless.state.value.phase == WirelessPhase.PROJECTING
-        send(Wire.READY, Wire.VERSION)
+        send(Wire.READY, Wire.VERSION, Bundle().apply { putBoolean(Wire.OPENHC_TOUCH_READY, true) })
         send(Wire.LINK, if (linked) 1 else 0)
         send(Wire.CALL, if (linked) HyperCarLink.state.value.call else 0)
         send(Wire.RECORDING, if (linked && HyperCarLink.state.value.recording) 1 else 0)

@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        io.github.gcbond.openhc.bridge.HyperCarLink.window = java.lang.ref.WeakReference(this)
         ContextCompat.registerReceiver(this, usbAttached, IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED), ContextCompat.RECEIVER_NOT_EXPORTED)
         // 回到前台时手机插着：当作刚插上。还没同意过 VPN 授权时不自动弹授权框（拒绝后回到前台会一直弹），等用户点首页的按钮。
         controller.startIfPlugged { if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED) }
@@ -179,6 +180,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        io.github.gcbond.openhc.bridge.HyperCarLink.run {
+            if (window?.get() === this@MainActivity) window = null
+        }
         unregisterReceiver(usbAttached)
         super.onStop()
     }

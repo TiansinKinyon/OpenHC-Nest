@@ -11,6 +11,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.input.MediaKeys
@@ -58,6 +59,25 @@ class HyperCarService : Service() {
     private var statusSupported = false
     private var encodingCluster = false
     private var linkGeneration = 0L
+    private val touchGate = BridgeTouchGate()
+    private var lastTouch: MotionEvent? = null
+    private var touchWindow: java.lang.ref.WeakReference<android.app.Activity>? = null
+
+    private fun cancelTouch() {
+        val last = lastTouch ?: return
+        lastTouch = null
+        val activity = touchWindow?.get()
+        touchWindow = null
+        try {
+            last.action = MotionEvent.ACTION_CANCEL
+            if (activity != null && !activity.isDestroyed) activity.dispatchTouchEvent(last)
+        } finally { last.recycle() }
+    }
+
+    private fun resetTouch() {
+        touchGate.reset(SystemClock.uptimeMillis())
+        cancelTouch()
+    }
     @Volatile private var callAudioActive = false
     private val hyperCarUid by lazy {
         runCatching { packageManager.getApplicationInfo(Wire.HYPERCAR, 0).uid }.getOrDefault(-1)
@@ -72,6 +92,7 @@ class HyperCarService : Service() {
             }.distinctUntilChanged().collect { (connected, status) ->
                 if (peer == null) return@collect
                 if (linked != connected) {
+                    resetTouch()
                     linked = connected
                     linkGeneration++
                     if (!linked) callAudioActive = false
@@ -99,16 +120,28 @@ class HyperCarService : Service() {
         when (msg.what) {
             Wire.DETACH -> detach()
             Wire.OPENHC_TOUCH -> {
-                val activity = HyperCarLink.window?.get() ?: return true
-                val display = activity.window.decorView.display ?: return true
-                if (display.displayId != msg.arg1 || display.name != "hypercar-d1" ||
-                    !activity.hasWindowFocus() || activity.isFinishing) return true
                 @Suppress("DEPRECATION")
-                val event = msg.data.getParcelable<android.view.MotionEvent>("motion") ?: return true
+                val event = msg.data.getParcelable<MotionEvent>("motion") ?: return true
                 try {
-                    val handled = activity.dispatchTouchEvent(event)
-                    if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN)
-                        android.util.Log.i("OpenHC-Touch", "bridge down display=${display.displayId} handled=$handled")
+                    val activity = HyperCarLink.window?.get()
+                    val display = activity?.window?.decorView?.display
+                    val start = event.actionMasked == MotionEvent.ACTION_DOWN
+                    val end = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+                    if (activity == null || display == null || display.displayId != msg.arg1 ||
+                        display.name != "hypercar-d1" || !activity.hasWindowFocus() || activity.isFinishing ||
+                        (!start && touchWindow?.get() !== activity) ||
+                        !touchGate.accept(event.downTime, event.eventTime, SystemClock.uptimeMillis(), start, end)) {
+                        cancelTouch()
+                        return true
+                    }
+                    if (start) {
+                        cancelTouch()
+                        touchWindow = java.lang.ref.WeakReference(activity)
+                    }
+                    lastTouch?.recycle()
+                    lastTouch = if (end) null else MotionEvent.obtainNoHistory(event)
+                    if (end) touchWindow = null
+                    activity.dispatchTouchEvent(event)
                 } finally { event.recycle() }
             }
             Wire.KEY -> if (linked) {
@@ -148,6 +181,7 @@ class HyperCarService : Service() {
 
     private fun attach(reply: Messenger, capabilities: Int) {
         detach()
+        resetTouch()
         val recipient = IBinder.DeathRecipient { main.post { if (peer?.binder == reply.binder) detach() } }
         if (runCatching { reply.binder.linkToDeath(recipient, 0) }.isFailure) return
         peer = reply
@@ -244,6 +278,7 @@ class HyperCarService : Service() {
 
     private fun detach() {
         val client = peer ?: return
+        resetTouch()
         peer = null
         death?.let { runCatching { client.binder.unlinkToDeath(it, 0) } }
         death = null
